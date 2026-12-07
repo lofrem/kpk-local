@@ -26,8 +26,12 @@ pub fn prepare_history_dir(dir: &Path) -> Result<PathBuf, String> {
 /// Читает историю. Если файла ещё нет — возвращает пустую историю.
 pub fn load_history(path: &Path) -> Result<History, String> {
     match fs::read_to_string(path) {
-        Ok(data) => serde_json::from_str(&data)
-            .map_err(|error| format!("не удалось разобрать {}: {error}", path.display())),
+        Ok(data) => {
+            let mut history: History = serde_json::from_str(&data)
+                .map_err(|error| format!("не удалось разобрать {}: {error}", path.display()))?;
+            history.migrate_legacy_bets();
+            Ok(history)
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(History::default()),
         Err(error) => Err(format!("не удалось прочитать {}: {error}", path.display())),
     }
@@ -63,7 +67,7 @@ pub fn save_history(path: &Path, history: &History) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{PairRecord, Press};
+    use crate::model::{Bet, PairRecord, Press};
     use chrono::Local;
 
     fn sample_history() -> History {
@@ -71,8 +75,18 @@ mod tests {
         History {
             pairs: vec![PairRecord {
                 id: 1,
-                name: "Тестовая пара".to_owned(),
-                expected_words: Some(12),
+                bets: vec![
+                    Bet {
+                        name: "Иван".to_owned(),
+                        expected_words: 12,
+                    },
+                    Bet {
+                        name: "Пётр".to_owned(),
+                        expected_words: 8,
+                    },
+                ],
+                name: String::new(),
+                expected_words: None,
                 started_at: now,
                 ended_at: now,
                 duration_secs: 0,
@@ -114,12 +128,24 @@ mod tests {
 
         assert_eq!(loaded.pairs.len(), 1);
         assert_eq!(loaded.pairs[0].id, 1);
-        assert_eq!(loaded.pairs[0].name, "Тестовая пара");
-        assert_eq!(loaded.pairs[0].expected_words, Some(12));
+        assert_eq!(loaded.pairs[0].bets.len(), 2);
+        assert_eq!(loaded.pairs[0].bets[0].name, "Иван");
+        assert_eq!(loaded.pairs[0].bets[1].expected_words, 8);
         assert_eq!(loaded.pairs[0].words, 2);
         assert_eq!(loaded.pairs[0].presses.len(), 2);
         assert!(path.exists());
         assert!(!path.with_file_name(".history.json.tmp").exists());
+    }
+
+    #[test]
+    fn prepare_history_dir_creates_nested_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("nested").join("history");
+
+        let prepared = prepare_history_dir(&dir).unwrap();
+
+        assert!(prepared.is_dir());
+        assert_eq!(prepared, fs::canonicalize(&dir).unwrap());
     }
 
     #[test]

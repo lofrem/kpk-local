@@ -12,14 +12,25 @@ pub struct Press {
     pub elapsed_secs: i64,
 }
 
+/// Одна ставка: кто и сколько слов «да» ожидает.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bet {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    pub expected_words: u32,
+}
+
 /// Завершённая пара: от первого нажатия до кнопки «Конец».
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairRecord {
     pub id: u64,
-    /// Имя или название пары, введённое пользователем.
+    /// Все ставки, сделанные на эту пару.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bets: Vec<Bet>,
+    /// Старое поле одиночной ставки. Нужно только для чтения прежних JSON.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
-    /// Сколько слов «да» ожидалось примерно.
+    /// Старое поле одиночной ставки. Нужно только для чтения прежних JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_words: Option<u32>,
     pub started_at: DateTime<Local>,
@@ -65,18 +76,13 @@ impl ActiveSession {
         self.presses.len()
     }
 
-    pub fn finish(
-        self,
-        ended_at: DateTime<Local>,
-        id: u64,
-        name: String,
-        expected_words: Option<u32>,
-    ) -> PairRecord {
+    pub fn finish(self, ended_at: DateTime<Local>, id: u64, bets: Vec<Bet>) -> PairRecord {
         let ended_at = ended_at.max(self.started_at);
         PairRecord {
             id,
-            name,
-            expected_words,
+            bets,
+            name: String::new(),
+            expected_words: None,
             started_at: self.started_at,
             ended_at,
             duration_secs: (ended_at - self.started_at).num_seconds().max(0),
@@ -94,6 +100,25 @@ pub struct History {
 }
 
 impl History {
+    /// Переносит старую одиночную ставку (name + expected_words) в список ставок.
+    pub fn migrate_legacy_bets(&mut self) {
+        for pair in &mut self.pairs {
+            if pair.bets.is_empty() {
+                if let Some(expected_words) = pair.expected_words.take() {
+                    pair.bets.push(Bet {
+                        name: std::mem::take(&mut pair.name),
+                        expected_words,
+                    });
+                } else {
+                    pair.name.clear();
+                }
+            } else {
+                pair.name.clear();
+                pair.expected_words = None;
+            }
+        }
+    }
+
     pub fn next_id(&self) -> u64 {
         self.pairs.iter().map(|pair| pair.id).max().unwrap_or(0) + 1
     }
@@ -151,6 +176,7 @@ mod tests {
     fn pair(id: u64, words: u32, duration_secs: i64) -> PairRecord {
         PairRecord {
             id,
+            bets: Vec::new(),
             name: String::new(),
             expected_words: None,
             started_at: at(0, 0),
@@ -178,11 +204,25 @@ mod tests {
         assert_eq!(session.presses[1].number, 2);
         assert_eq!(session.presses[1].elapsed_secs, 75);
 
-        let finished = session.finish(at(2, 0), 7, "Иван".to_owned(), Some(15));
+        let finished = session.finish(
+            at(2, 0),
+            7,
+            vec![
+                Bet {
+                    name: "Иван".to_owned(),
+                    expected_words: 15,
+                },
+                Bet {
+                    name: "Пётр".to_owned(),
+                    expected_words: 20,
+                },
+            ],
+        );
 
         assert_eq!(finished.id, 7);
-        assert_eq!(finished.name, "Иван");
-        assert_eq!(finished.expected_words, Some(15));
+        assert_eq!(finished.bets.len(), 2);
+        assert_eq!(finished.bets[0].name, "Иван");
+        assert_eq!(finished.bets[1].expected_words, 20);
         assert_eq!(finished.words, 2);
         assert_eq!(finished.duration_secs, 120);
         assert_eq!(finished.presses[1].elapsed_secs, 75);
@@ -210,7 +250,36 @@ mod tests {
     }
 
     #[test]
-    fn old_history_without_name_fields_still_loads() {
+    fn legacy_single_bet_is_migrated_to_bets_list() {
+        let json = r#"{
+            "pairs": [{
+                "id": 1,
+                "name": "Иван",
+                "expected_words": 4,
+                "started_at": "2026-12-07T10:00:00+03:00",
+                "ended_at": "2026-12-07T10:01:00+03:00",
+                "duration_secs": 60,
+                "words": 1,
+                "presses": []
+            }]
+        }"#;
+
+        let mut history: History = serde_json::from_str(json).expect("старый JSON должен читаться");
+        history.migrate_legacy_bets();
+
+        assert_eq!(
+            history.pairs[0].bets,
+            vec![Bet {
+                name: "Иван".to_owned(),
+                expected_words: 4,
+            }]
+        );
+        assert_eq!(history.pairs[0].name, "");
+        assert_eq!(history.pairs[0].expected_words, None);
+    }
+
+    #[test]
+    fn history_without_bets_still_loads() {
         let json = r#"{
             "pairs": [{
                 "id": 1,
@@ -223,7 +292,6 @@ mod tests {
         }"#;
 
         let history: History = serde_json::from_str(json).expect("старый JSON должен читаться");
-        assert_eq!(history.pairs[0].name, "");
-        assert_eq!(history.pairs[0].expected_words, None);
+        assert!(history.pairs[0].bets.is_empty());
     }
 }

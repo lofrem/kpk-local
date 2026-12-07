@@ -4,7 +4,8 @@ use std::time::Duration;
 use chrono::{DateTime, Local};
 use eframe::egui::{self, Align, Color32, Layout, RichText};
 
-use crate::model::{ActiveSession, History, PairRecord, Press, now_seconds};
+use crate::config;
+use crate::model::{ActiveSession, Bet, History, PairRecord, Press, now_seconds};
 use crate::storage;
 
 const ACCENT: Color32 = Color32::from_rgb(96, 214, 164);
@@ -19,14 +20,24 @@ enum Tab {
     History,
 }
 
+#[derive(Clone, Default)]
+struct BetInput {
+    name: String,
+    expected: String,
+}
+
 pub struct CounterApp {
     tab: Tab,
     history: History,
     active: Option<ActiveSession>,
     last_finished: Option<PairRecord>,
+    history_dir: PathBuf,
     history_path: PathBuf,
+    dir_input: String,
+    bets: Vec<BetInput>,
     load_error: Option<String>,
     save_error: Option<String>,
+    settings_error: Option<String>,
     last_saved: Option<DateTime<Local>>,
 }
 
@@ -41,7 +52,29 @@ impl CounterApp {
         style.spacing.item_spacing = egui::vec2(8.0, 10.0);
         cc.egui_ctx.set_style_of(egui::Theme::Dark, style);
 
-        let history_path = storage::default_history_path();
+        let default_dir = storage::default_history_dir();
+        let (history_dir, settings_error) = match config::load() {
+            Ok(config) => match config.history_dir {
+                Some(dir) => {
+                    let dir = PathBuf::from(dir);
+                    if dir.is_dir() {
+                        (dir, None)
+                    } else {
+                        let message = format!(
+                            "Папка истории из настроек недоступна: {}. Используется {}",
+                            dir.display(),
+                            default_dir.display()
+                        );
+                        (default_dir, Some(message))
+                    }
+                }
+                None => (default_dir, None),
+            },
+            Err(error) => (default_dir, Some(error)),
+        };
+
+        let history_path = history_dir.join(storage::HISTORY_FILE_NAME);
+        let dir_input = history_dir.display().to_string();
         let (history, load_error) = match storage::load_history(&history_path) {
             Ok(history) => (history, None),
             Err(error) => (History::default(), Some(error)),
@@ -52,9 +85,13 @@ impl CounterApp {
             history,
             active: None,
             last_finished: None,
+            history_dir,
             history_path,
+            dir_input,
+            bets: vec![BetInput::default()],
             load_error,
             save_error: None,
+            settings_error,
             last_saved: None,
         }
     }
@@ -93,6 +130,9 @@ impl CounterApp {
             if let Some(error) = &self.save_error {
                 ui.label(RichText::new(format!("⚠ История не сохранена: {error}")).color(DANGER));
             }
+            if let Some(error) = &self.settings_error {
+                ui.label(RichText::new(format!("⚠ {error}")).color(DANGER));
+            }
 
             ui.add_space(6.0);
         });
@@ -100,6 +140,8 @@ impl CounterApp {
 
     fn number_tab(&mut self, ui: &mut egui::Ui) {
         let is_active = self.active.is_some();
+
+        let mut bets = std::mem::take(&mut self.bets);
 
         let (count, caption, status) = if let Some(active) = &self.active {
             let elapsed = (Local::now() - active.started_at).num_seconds().max(0);
@@ -129,6 +171,11 @@ impl CounterApp {
                 "Пара не начата — нажмите «+1 ДА»".to_owned(),
             )
         };
+
+        let active_forecast = self
+            .active
+            .as_ref()
+            .map(|active| (active.words() as u32, collect_bets(&bets)));
 
         let average_words = self.history.average_words().map(|value| fmt_num(value, 2));
         let average_rate = self
@@ -162,7 +209,74 @@ impl CounterApp {
                             .color(ACCENT),
                     );
                     ui.label(RichText::new(status).size(14.0).color(MUTED));
-                    ui.add_space(14.0);
+                    ui.add_space(12.0);
+
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(360.0, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(360.0);
+                            ui.label(RichText::new("СТАВКИ").size(12.0).color(MUTED));
+                            ui.label(
+                                RichText::new(
+                                    "Имя и ожидаемое число «да»; пустые строки не сохраняются",
+                                )
+                                .size(11.0)
+                                .color(MUTED),
+                            );
+                            ui.add_space(2.0);
+
+                            let mut remove_bet = None;
+                            for (index, bet) in bets.iter_mut().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.add_sized(
+                                        [200.0, 26.0],
+                                        egui::TextEdit::singleline(&mut bet.name).hint_text("имя"),
+                                    );
+                                    ui.add_sized(
+                                        [80.0, 26.0],
+                                        egui::TextEdit::singleline(&mut bet.expected)
+                                            .hint_text("число")
+                                            .char_limit(6),
+                                    );
+                                    if ui.button("×").on_hover_text("Удалить ставку").clicked()
+                                    {
+                                        remove_bet = Some(index);
+                                    }
+                                });
+                            }
+                            if let Some(index) = remove_bet {
+                                bets.remove(index);
+                            }
+                            if ui.button("+ Добавить ставку").clicked() {
+                                bets.push(BetInput::default());
+                            }
+
+                            if let Some((actual, saved_bets)) = &active_forecast
+                                && !saved_bets.is_empty()
+                            {
+                                ui.add_space(4.0);
+                                for bet in saved_bets {
+                                    let name = if bet.name.is_empty() {
+                                        "Без имени"
+                                    } else {
+                                        &bet.name
+                                    };
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{name}: ставка {} · факт {actual} · {}",
+                                            bet.expected_words,
+                                            forecast_diff(*actual, bet.expected_words)
+                                        ))
+                                        .size(12.0)
+                                        .color(MUTED),
+                                    );
+                                }
+                            }
+                        },
+                    );
+
+                    ui.add_space(12.0);
 
                     let add_button = egui::Button::new(
                         RichText::new("+1  ДА")
@@ -238,6 +352,11 @@ impl CounterApp {
                 ui.add_space(16.0);
             });
 
+        for bet in &mut bets {
+            bet.expected.retain(|character| character.is_ascii_digit());
+        }
+        self.bets = bets;
+
         if add_clicked {
             self.add_word();
         }
@@ -254,6 +373,7 @@ impl CounterApp {
                 duration_secs: (Local::now() - active.started_at).num_seconds().max(0),
                 presses: &active.presses,
                 active: true,
+                bets: collect_bets(&self.bets),
             })
         } else {
             self.last_finished.as_ref().map(|pair| JournalData {
@@ -262,6 +382,7 @@ impl CounterApp {
                 duration_secs: pair.duration_secs,
                 presses: &pair.presses,
                 active: false,
+                bets: pair.bets.clone(),
             })
         };
 
@@ -313,6 +434,34 @@ impl CounterApp {
             .color(MUTED),
         );
 
+        if !data.bets.is_empty() {
+            ui.add_space(4.0);
+            ui.label(RichText::new("СТАВКИ").size(12.0).color(MUTED));
+            egui::Grid::new("journal_bets")
+                .num_columns(4)
+                .striped(true)
+                .spacing([18.0, 4.0])
+                .show(ui, |ui| {
+                    ui.strong("Имя");
+                    ui.strong("Ставка");
+                    ui.strong("Факт");
+                    ui.strong("Отклонение");
+                    ui.end_row();
+
+                    for bet in &data.bets {
+                        ui.label(if bet.name.is_empty() {
+                            "—"
+                        } else {
+                            bet.name.as_str()
+                        });
+                        ui.monospace(bet.expected_words.to_string());
+                        ui.monospace(data.presses.len().to_string());
+                        ui.label(forecast_diff(data.presses.len() as u32, bet.expected_words));
+                        ui.end_row();
+                    }
+                });
+        }
+
         ui.add_space(6.0);
         ui.separator();
 
@@ -339,7 +488,7 @@ impl CounterApp {
             });
     }
 
-    fn history_tab(&self, ui: &mut egui::Ui) {
+    fn history_tab(&mut self, ui: &mut egui::Ui) {
         let average = self.history.average_words().map(|value| fmt_num(value, 2));
         let total_words = self.history.total_words();
 
@@ -366,13 +515,41 @@ impl CounterApp {
             );
         }
 
+        let mut choose_folder = false;
+        let mut apply_path = false;
+        let mut reset_path = false;
+
         ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("ПАПКА ИСТОРИИ").size(12.0).color(MUTED));
+            if ui.button("Выбрать папку…").clicked() {
+                choose_folder = true;
+            }
+            if ui.button("По умолчанию").clicked() {
+                reset_path = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Путь:");
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut self.dir_input)
+                    .desired_width((ui.available_width() - 110.0).max(120.0))
+                    .hint_text("папка для history.json"),
+            );
+            let enter =
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if ui.button("Применить").clicked() || enter {
+                apply_path = true;
+            }
+        });
         ui.label(
             RichText::new(format!("JSON: {}", self.history_path.display()))
                 .monospace()
                 .small()
                 .color(MUTED),
         );
+
+        ui.add_space(4.0);
         ui.separator();
 
         if self.history.pairs.is_empty() {
@@ -390,18 +567,90 @@ impl CounterApp {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for pair in self.history.pairs.iter().rev() {
-                        let title = format!(
-                            "Пара #{} · {} · {} слов · {}",
+                        let mut title = format!(
+                            "Пара #{} · {}",
                             pair.id,
-                            pair.started_at.format("%d.%m.%Y %H:%M"),
-                            pair.words,
-                            fmt_duration(pair.duration_secs)
+                            pair.started_at.format("%d.%m.%Y %H:%M")
                         );
+                        title.push_str(&format!(" · {} слов", pair.words));
+                        if !pair.bets.is_empty() {
+                            title.push_str(&format!(" · ставок: {}", pair.bets.len()));
+                        }
+                        title.push_str(&format!(" · {}", fmt_duration(pair.duration_secs)));
+
                         egui::CollapsingHeader::new(RichText::new(title).strong()).show(ui, |ui| {
                             pair_details(ui, pair);
                         });
                     }
                 });
+        }
+
+        if choose_folder
+            && let Some(dir) = rfd::FileDialog::new()
+                .set_directory(&self.history_dir)
+                .pick_folder()
+        {
+            self.change_history_dir(dir);
+        }
+        if reset_path {
+            self.change_history_dir(storage::default_history_dir());
+        }
+        if apply_path {
+            let input = self.dir_input.trim();
+            if input.is_empty() {
+                self.settings_error = Some("путь к папке истории пуст".to_owned());
+            } else {
+                self.change_history_dir(path_from_input(input));
+            }
+        }
+    }
+
+    fn change_history_dir(&mut self, dir: PathBuf) {
+        let dir = match storage::prepare_history_dir(&dir) {
+            Ok(dir) => dir,
+            Err(error) => {
+                self.settings_error = Some(error);
+                return;
+            }
+        };
+
+        let path = dir.join(storage::HISTORY_FILE_NAME);
+        if path == self.history_path {
+            self.dir_input = dir.display().to_string();
+            return;
+        }
+
+        if path.exists() {
+            match storage::load_history(&path) {
+                Ok(history) => {
+                    self.history = history;
+                    self.last_finished = None;
+                    self.load_error = None;
+                    self.last_saved = None;
+                }
+                Err(error) => {
+                    self.settings_error = Some(error);
+                    return;
+                }
+            }
+        } else if let Err(error) = storage::save_history(&path, &self.history) {
+            self.settings_error = Some(error);
+            return;
+        }
+
+        self.history_dir = dir.clone();
+        self.history_path = path;
+        self.dir_input = dir.display().to_string();
+        self.save_error = None;
+        self.last_saved = None;
+
+        match config::save_history_dir(&dir) {
+            Ok(()) => self.settings_error = None,
+            Err(error) => {
+                self.settings_error = Some(format!(
+                    "Папка изменена, но настройка не сохранена: {error}"
+                ));
+            }
         }
     }
 
@@ -417,9 +666,11 @@ impl CounterApp {
         };
 
         let now = now_seconds();
-        let pair = active.finish(now, self.history.next_id());
+        let bets = collect_bets(&self.bets);
+        let pair = active.finish(now, self.history.next_id(), bets);
         self.history.pairs.push(pair.clone());
         self.last_finished = Some(pair);
+        self.bets = vec![BetInput::default()];
 
         match storage::save_history(&self.history_path, &self.history) {
             Ok(()) => {
@@ -454,9 +705,39 @@ struct JournalData<'a> {
     duration_secs: i64,
     presses: &'a [Press],
     active: bool,
+    bets: Vec<Bet>,
 }
 
 fn pair_details(ui: &mut egui::Ui, pair: &PairRecord) {
+    if !pair.bets.is_empty() {
+        ui.label(RichText::new("Ставки").strong());
+        ui.add_space(2.0);
+        egui::Grid::new(format!("pair_bets_{}", pair.id))
+            .num_columns(4)
+            .striped(true)
+            .spacing([18.0, 4.0])
+            .show(ui, |ui| {
+                ui.strong("Имя");
+                ui.strong("Ставка");
+                ui.strong("Факт");
+                ui.strong("Отклонение");
+                ui.end_row();
+
+                for bet in &pair.bets {
+                    ui.label(if bet.name.is_empty() {
+                        "—"
+                    } else {
+                        bet.name.as_str()
+                    });
+                    ui.monospace(bet.expected_words.to_string());
+                    ui.monospace(pair.words.to_string());
+                    ui.label(forecast_diff(pair.words, bet.expected_words));
+                    ui.end_row();
+                }
+            });
+        ui.add_space(4.0);
+    }
+
     ui.label(format!(
         "Начало: {}",
         pair.started_at.format("%d.%m.%Y %H:%M:%S")
@@ -497,6 +778,50 @@ fn pair_details(ui: &mut egui::Ui, pair: &PairRecord) {
     ui.add_space(6.0);
 }
 
+fn collect_bets(inputs: &[BetInput]) -> Vec<Bet> {
+    inputs
+        .iter()
+        .filter_map(|input| {
+            parse_expected(&input.expected).map(|expected_words| Bet {
+                name: input.name.trim().to_owned(),
+                expected_words,
+            })
+        })
+        .collect()
+}
+
+fn parse_expected(input: &str) -> Option<u32> {
+    let input = input.trim();
+    if input.is_empty() {
+        None
+    } else {
+        input.parse().ok()
+    }
+}
+
+fn forecast_diff(actual: u32, expected: u32) -> String {
+    match actual as i64 - expected as i64 {
+        0 => "точно по прогнозу".to_owned(),
+        difference if difference > 0 => format!("больше прогноза на {difference}"),
+        difference => format!("меньше прогноза на {}", -difference),
+    }
+}
+
+fn path_from_input(input: &str) -> PathBuf {
+    let input = input.trim();
+    if input == "~"
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home);
+    }
+    if let Some(rest) = input.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(input)
+}
+
 fn fmt_num(value: f64, decimals: usize) -> String {
     format!("{value:.decimals$}").replace('.', ",")
 }
@@ -526,5 +851,64 @@ fn fmt_clock(total_secs: i64) -> String {
         format!("{hours}:{minutes:02}:{seconds:02}")
     } else {
         format!("{minutes:02}:{seconds:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expected_number_is_optional_and_trimmed() {
+        assert_eq!(parse_expected(""), None);
+        assert_eq!(parse_expected("   "), None);
+        assert_eq!(parse_expected(" 20 "), Some(20));
+        assert_eq!(parse_expected("0"), Some(0));
+        assert_eq!(parse_expected("двадцать"), None);
+    }
+
+    #[test]
+    fn forecast_difference_is_described_in_words() {
+        assert_eq!(forecast_diff(10, 10), "точно по прогнозу");
+        assert_eq!(forecast_diff(13, 10), "больше прогноза на 3");
+        assert_eq!(forecast_diff(8, 10), "меньше прогноза на 2");
+    }
+
+    #[test]
+    fn several_bets_are_collected_and_incomplete_rows_ignored() {
+        let inputs = vec![
+            BetInput {
+                name: " Иван ".to_owned(),
+                expected: " 20 ".to_owned(),
+            },
+            BetInput {
+                name: "Пётр".to_owned(),
+                expected: String::new(),
+            },
+            BetInput {
+                name: String::new(),
+                expected: "8".to_owned(),
+            },
+            BetInput {
+                name: "Анна".to_owned(),
+                expected: "много".to_owned(),
+            },
+        ];
+
+        let bets = collect_bets(&inputs);
+
+        assert_eq!(
+            bets,
+            vec![
+                Bet {
+                    name: "Иван".to_owned(),
+                    expected_words: 20,
+                },
+                Bet {
+                    name: String::new(),
+                    expected_words: 8,
+                },
+            ]
+        );
     }
 }
