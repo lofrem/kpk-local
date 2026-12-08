@@ -24,6 +24,8 @@ enum Tab {
 struct BetInput {
     name: String,
     expected: String,
+    /// Дополнительное число, которое можно прибавить к ставке одной кнопкой.
+    add: String,
 }
 
 pub struct CounterApp {
@@ -212,14 +214,14 @@ impl CounterApp {
                     ui.add_space(12.0);
 
                     ui.allocate_ui_with_layout(
-                        egui::vec2(360.0, 0.0),
+                        egui::vec2(520.0, 0.0),
                         Layout::top_down(Align::Min),
                         |ui| {
-                            ui.set_width(360.0);
+                            ui.set_width(520.0);
                             ui.label(RichText::new("СТАВКИ").size(12.0).color(MUTED));
                             ui.label(
                                 RichText::new(
-                                    "Имя и ожидаемое число «да»; пустые строки не сохраняются",
+                                    "Имя и ожидаемое число «да»; пустые строки не сохраняются. Можно дописать число и нажать «+», чтобы прибавить к ставке.",
                                 )
                                 .size(11.0)
                                 .color(MUTED),
@@ -230,7 +232,7 @@ impl CounterApp {
                             for (index, bet) in bets.iter_mut().enumerate() {
                                 ui.horizontal(|ui| {
                                     ui.add_sized(
-                                        [200.0, 26.0],
+                                        [180.0, 26.0],
                                         egui::TextEdit::singleline(&mut bet.name).hint_text("имя"),
                                     );
                                     ui.add_sized(
@@ -239,6 +241,19 @@ impl CounterApp {
                                             .hint_text("число")
                                             .char_limit(6),
                                     );
+                                    ui.add_sized(
+                                        [70.0, 26.0],
+                                        egui::TextEdit::singleline(&mut bet.add)
+                                            .hint_text("+N")
+                                            .char_limit(6),
+                                    );
+                                    if ui
+                                        .button("+")
+                                        .on_hover_text("Прибавить дополнительное число к ставке")
+                                        .clicked()
+                                    {
+                                        apply_bet_add(bet);
+                                    }
                                     if ui.button("×").on_hover_text("Удалить ставку").clicked()
                                     {
                                         remove_bet = Some(index);
@@ -354,6 +369,7 @@ impl CounterApp {
 
         for bet in &mut bets {
             bet.expected.retain(|character| character.is_ascii_digit());
+            bet.add.retain(|character| character.is_ascii_digit());
         }
         self.bets = bets;
 
@@ -799,6 +815,15 @@ fn parse_expected(input: &str) -> Option<u32> {
     }
 }
 
+fn apply_bet_add(bet: &mut BetInput) {
+    let Some(add) = parse_expected(&bet.add) else {
+        return;
+    };
+    let base = parse_expected(&bet.expected).unwrap_or(0);
+    bet.expected = base.saturating_add(add).to_string();
+    bet.add.clear();
+}
+
 fn forecast_diff(actual: u32, expected: u32) -> String {
     match actual as i64 - expected as i64 {
         0 => "точно по прогнозу".to_owned(),
@@ -880,18 +905,22 @@ mod tests {
             BetInput {
                 name: " Иван ".to_owned(),
                 expected: " 20 ".to_owned(),
+                add: String::new(),
             },
             BetInput {
                 name: "Пётр".to_owned(),
                 expected: String::new(),
+                add: String::new(),
             },
             BetInput {
                 name: String::new(),
                 expected: "8".to_owned(),
+                add: String::new(),
             },
             BetInput {
                 name: "Анна".to_owned(),
                 expected: "много".to_owned(),
+                add: String::new(),
             },
         ];
 
@@ -910,5 +939,41 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn add_value_is_applied_to_bet_and_cleared() {
+        let mut bet = BetInput {
+            name: "Иван".to_owned(),
+            expected: "10".to_owned(),
+            add: "5".to_owned(),
+        };
+        apply_bet_add(&mut bet);
+        assert_eq!(bet.expected, "15");
+        assert_eq!(bet.add, "");
+
+        bet.add = "2".to_owned();
+        apply_bet_add(&mut bet);
+        assert_eq!(bet.expected, "17");
+
+        // Empty base is treated as 0.
+        let mut empty = BetInput {
+            name: String::new(),
+            expected: String::new(),
+            add: "7".to_owned(),
+        };
+        apply_bet_add(&mut empty);
+        assert_eq!(empty.expected, "7");
+        assert_eq!(empty.add, "");
+
+        // Invalid add does nothing.
+        let mut bad = BetInput {
+            name: String::new(),
+            expected: "3".to_owned(),
+            add: "x".to_owned(),
+        };
+        apply_bet_add(&mut bad);
+        assert_eq!(bad.expected, "3");
+        assert_eq!(bad.add, "x");
     }
 }
